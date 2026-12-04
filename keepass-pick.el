@@ -141,13 +141,22 @@ include ERRORS in the message."
     (format "Wrong master password for %s" (abbreviate-file-name database)))
    ((string-search "Could not find entry" errors)
     (format "No such entry in %s" (abbreviate-file-name database)))
+   ((string-search "has no TOTP set up" errors)
+    "This entry has no TOTP set up")
    (t
     (format "%s failed with exit status %d" keepass-pick-program status))))
+
+(defun keepass-pick--unlocked-p (status errors)
+  "Return non-nil if a call with exit STATUS and ERRORS unlocked the database.
+An error about the entry means the master password was right."
+  (or (eql status 0)
+      (string-search "Could not find entry" errors)
+      (string-search "has no TOTP set up" errors)))
 
 (defun keepass-pick--run (database command &rest arguments)
   "Run COMMAND on DATABASE with ARGUMENTS and return the standard output.
 Unlock DATABASE with the cached master password, or ask for it.  Cache
-the password only after a successful call."
+the password only after a call that unlocked the database."
   (unless (file-exists-p database)
     (user-error "No database file %s" database))
   (let* ((key (keepass-pick--cache-key database))
@@ -160,10 +169,11 @@ the password only after a successful call."
                      (keepass-pick--call
                       (append (list command (expand-file-name database)) arguments)
                       password)))
+          (when (keepass-pick--unlocked-p status errors)
+            (keepass-pick--cache-password key password)
+            (setq cached t))
           (unless (eql status 0)
             (user-error "%s" (keepass-pick--failure-message database status errors)))
-          (keepass-pick--cache-password key password)
-          (setq cached t)
           output)
       (unless cached
         (password-cache-remove key)
@@ -196,9 +206,11 @@ the password only after a successful call."
          (complete-with-action action entries string predicate)))
      nil t)))
 
-(defun keepass-pick--show (database entry attribute)
-  "Return the value of ATTRIBUTE of ENTRY in DATABASE."
-  (let ((output (keepass-pick--run database "show" "-s" "-a" attribute entry)))
+(defun keepass-pick--show (database entry &rest options)
+  "Return the output of `show' with OPTIONS for ENTRY in DATABASE.
+Remove the final newline that the CLI adds."
+  (let ((output (apply #'keepass-pick--run database "show"
+                       (append options (list entry)))))
     (prog1 (if (string-suffix-p "\n" output)
                (substring output 0 -1)
              (copy-sequence output))
@@ -241,14 +253,45 @@ LABEL names the secret in the message."
   (run-at-time keepass-pick-clear-seconds nil #'keepass-pick--clear secret)
   (message "Copied %s, clears in %d seconds" label keepass-pick-clear-seconds))
 
+(defconst keepass-pick--actions
+  '(("password" . "Password")
+    ("user name" . "UserName")
+    ("URL" . "URL")
+    ("notes" . "Notes")
+    ("TOTP code" . totp))
+  "Map each action label to the attribute to copy, or to `totp'.")
+
+(defun keepass-pick--read-action ()
+  "Ask what to copy and return its entry in `keepass-pick--actions'."
+  (assoc (completing-read (format-prompt "Copy" "password")
+                          keepass-pick--actions nil t nil nil "password")
+         keepass-pick--actions))
+
+(defun keepass-pick--copy-field (database entry label attribute)
+  "Copy ATTRIBUTE of ENTRY in DATABASE, named LABEL in messages.
+ATTRIBUTE is an attribute name, or `totp' for the current TOTP code."
+  (let ((value (if (eq attribute 'totp)
+                   (keepass-pick--show database entry "-t")
+                 (keepass-pick--show database entry "-s" "-a" attribute))))
+    (when (string-empty-p value)
+      (user-error "%s has no %s" entry label))
+    (keepass-pick--copy value (format "%s of %s" label entry))))
+
 ;;;###autoload
 (defun keepass-pick (database)
-  "Pick an entry in DATABASE and copy its password.
+  "Pick an entry in DATABASE, then pick what to copy.
 The copy is removed after `keepass-pick-clear-seconds'."
   (interactive (list (keepass-pick--database)))
-  (let ((entry (keepass-pick--read-entry database)))
-    (keepass-pick--copy (keepass-pick--show database entry "Password")
-                        (format "password of %s" entry))))
+  (let* ((entry (keepass-pick--read-entry database))
+         (action (keepass-pick--read-action)))
+    (keepass-pick--copy-field database entry (car action) (cdr action))))
+
+;;;###autoload
+(defun keepass-pick-totp (database)
+  "Pick an entry in DATABASE and copy its current TOTP code."
+  (interactive (list (keepass-pick--database)))
+  (keepass-pick--copy-field database (keepass-pick--read-entry database)
+                            "TOTP code" 'totp))
 
 ;;;###autoload
 (defun keepass-pick-forget-password (database)

@@ -19,3 +19,8 @@ check: && test
 
 test:
     emacs -Q --batch -L . -l test/keepass-pick-test.el -f ert-run-tests-batch-and-exit
+
+# Rebuild the fixture database from its XML source. Master password: test.
+fixture:
+    rm -f test/fixtures/test.kdbx
+    printf 'test\ntest\n' | keepassxc-cli import -q -p -t 100 test/fixtures/test.xml test/fixtures/test.kdbx 2>/dev/null

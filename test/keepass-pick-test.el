@@ -77,7 +77,7 @@ It is longer than `yank-menu-length', so the yank menu shortens it.")
   "A password comes back without the newline the CLI adds."
   (keepass-pick-test-with-password "test"
     (should (equal (keepass-pick--show keepass-pick-test-database
-                                       "Web/Mail/Example" "Password")
+                                       "Web/Mail/Example" "-s" "-a" "Password")
                    keepass-pick-test-secret))))
 
 (ert-deftest keepass-pick-test-copy-then-clear ()
@@ -99,21 +99,68 @@ It is longer than `yank-menu-length', so the yank menu shortens it.")
     (should (equal yank-menu (list "Select Yank" nil)))
     (should (string-empty-p (string-trim secret "\0*" "\0*")))))
 
+(defmacro keepass-pick-test-with-choices (entry action &rest body)
+  "Run BODY with ENTRY and ACTION as the answers, and an empty kill ring."
+  (declare (indent 2))
+  `(keepass-pick-test-with-password "test"
+     (let ((kill-ring nil)
+           (kill-ring-yank-pointer nil))
+       (cl-letf (((symbol-function 'completing-read)
+                  (lambda (prompt &rest _)
+                    (if (string-prefix-p "Entry" prompt) ,entry ,action)))
+                 ((symbol-function 'run-at-time) #'ignore))
+         ,@body))))
+
 (ert-deftest keepass-pick-test-password-not-in-messages ()
   "Copying a password never writes it to *Messages*."
-  (keepass-pick-test-with-password "test"
-    (let ((kill-ring nil)
-          (kill-ring-yank-pointer nil))
-      (with-current-buffer (messages-buffer)
-        (let ((inhibit-read-only t))
-          (erase-buffer)))
-      (cl-letf (((symbol-function 'completing-read)
-                 (lambda (&rest _) "Web/Mail/Example"))
-                ((symbol-function 'run-at-time) #'ignore))
-        (keepass-pick keepass-pick-test-database))
-      (should (equal (car kill-ring) keepass-pick-test-secret))
-      (with-current-buffer (messages-buffer)
-        (should-not (string-search keepass-pick-test-secret (buffer-string)))))))
+  (with-current-buffer (messages-buffer)
+    (let ((inhibit-read-only t))
+      (erase-buffer)))
+  (keepass-pick-test-with-choices "Web/Mail/Example" "password"
+    (keepass-pick keepass-pick-test-database)
+    (should (equal (car kill-ring) keepass-pick-test-secret)))
+  (with-current-buffer (messages-buffer)
+    (should-not (string-search keepass-pick-test-secret (buffer-string)))))
+
+(ert-deftest keepass-pick-test-action-default-is-password ()
+  "The action prompt offers the password as default, so RET RET copies it."
+  (let ((default nil))
+    (cl-letf (((symbol-function 'completing-read)
+               (lambda (_prompt _collection &optional _predicate _require-match
+                                _initial _history default-value &rest _)
+                 (setq default default-value))))
+      (keepass-pick--read-action))
+    (should (equal default "password"))))
+
+(ert-deftest keepass-pick-test-notes ()
+  "Notes come back with all their lines."
+  (keepass-pick-test-with-choices "Top" "notes"
+    (keepass-pick keepass-pick-test-database)
+    (should (equal (car kill-ring) "line one\nline two"))))
+
+(ert-deftest keepass-pick-test-empty-field ()
+  "An empty field is an error and copies nothing."
+  (keepass-pick-test-with-choices "Top" "URL"
+    (should (equal (cadr (should-error (keepass-pick keepass-pick-test-database)
+                                       :type 'user-error))
+                   "Top has no URL"))
+    (should-not kill-ring)))
+
+(ert-deftest keepass-pick-test-totp ()
+  "The TOTP command copies a six-digit code."
+  (keepass-pick-test-with-choices "Top" nil
+    (keepass-pick-totp keepass-pick-test-database)
+    (should (string-match-p (rx bos (= 6 digit) eos) (car kill-ring)))))
+
+(ert-deftest keepass-pick-test-no-totp-keeps-password ()
+  "An entry without TOTP is an error, but the master password stays cached."
+  (keepass-pick-test-with-choices "Web/Mail/Example" nil
+    (should (equal (cadr (should-error (keepass-pick-totp keepass-pick-test-database)
+                                       :type 'user-error))
+                   "This entry has no TOTP set up"))
+    (should-not kill-ring)
+    (should (password-in-cache-p
+             (keepass-pick--cache-key keepass-pick-test-database)))))
 
 (provide 'keepass-pick-test)
 ;;; keepass-pick-test.el ends here
