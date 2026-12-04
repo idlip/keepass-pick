@@ -299,5 +299,36 @@ master password is read only once, as it is cached after the first call."
       (keepass-pick--write database password "edit" "-p" "Top")
       (should (string-empty-p (string-trim password "\0*" "\0*"))))))
 
+(ert-deftest keepass-pick-test-add-typed ()
+  "An added entry gets the typed password, user name and URL."
+  (keepass-pick-test-with-scratch database
+      (list "test" "Web/New" "carol" "https://new.example" "type" "added secret")
+    (keepass-pick-add database)
+    (should (equal (keepass-pick--show database "Web/New" "-s" "-a" "Password")
+                   "added secret"))
+    (should (equal (keepass-pick--show database "Web/New" "-a" "UserName") "carol"))
+    (should (equal (keepass-pick--show database "Web/New" "-a" "URL")
+                   "https://new.example"))))
+
+(ert-deftest keepass-pick-test-add-generated ()
+  "An added entry can get a generated password and no user name or URL."
+  (keepass-pick-test-with-scratch database (list "test" "Generated" "" "" "generate")
+    (keepass-pick-add database)
+    (should (= (length (keepass-pick--show database "Generated" "-s" "-a" "Password"))
+               32))
+    (should (equal (keepass-pick--show database "Generated" "-a" "UserName") ""))))
+
+(ert-deftest keepass-pick-test-add-existing ()
+  "Adding an entry that exists is a clear error."
+  (keepass-pick-test-with-scratch database (list "test" "Top" "" "" "generate")
+    (should (equal (cadr (should-error (keepass-pick-add database) :type 'user-error))
+                   "Cannot add the entry: it exists, or its group is missing"))))
+
+(ert-deftest keepass-pick-test-add-needs-title ()
+  "A group path without a title is refused before any other question."
+  (keepass-pick-test-with-scratch database (list "test" "Web/")
+    (should (equal (cadr (should-error (keepass-pick-add database) :type 'user-error))
+                   "Give the new entry a title"))))
+
 (provide 'keepass-pick-test)
 ;;; keepass-pick-test.el ends here

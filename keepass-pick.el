@@ -171,6 +171,8 @@ include ERRORS in the message."
     "This entry has no such attribute")
    ((string-search "Not changing any field" errors)
     "Nothing to change")
+   ((string-search "Could not create entry" errors)
+    "Cannot add the entry: it exists, or its group is missing")
    (t
     (format "%s failed with exit status %d" keepass-pick-program status))))
 
@@ -181,7 +183,8 @@ An error about the entry means the master password was right."
       (string-search "Could not find entry" errors)
       (string-search "has no TOTP set up" errors)
       (string-search "unknown attribute" errors)
-      (string-search "Not changing any field" errors)))
+      (string-search "Not changing any field" errors)
+      (string-search "Could not create entry" errors)))
 
 (defun keepass-pick--run (database command &rest arguments)
   "Run COMMAND on DATABASE with ARGUMENTS and return the standard output."
@@ -224,13 +227,16 @@ Cache the password only after a call that unlocked the database."
     (add-face-text-property 0 (1+ slash) 'shadow t path))
   path)
 
+(defun keepass-pick--paths (database)
+  "Return the paths of all groups and entries in DATABASE.
+Group paths end in a slash."
+  (remove "[empty]" (split-string (keepass-pick--run database "ls" "-R" "-f") "\n" t)))
+
 (defun keepass-pick--entries (database)
   "Return the entry paths in DATABASE, without the groups."
-  (let ((lines (split-string (keepass-pick--run database "ls" "-R" "-f") "\n" t)))
-    (mapcar #'keepass-pick--shadow-group
-            (seq-remove (lambda (line)
-                          (or (string-suffix-p "/" line) (equal line "[empty]")))
-                        lines))))
+  (mapcar #'keepass-pick--shadow-group
+          (seq-remove (lambda (path) (string-suffix-p "/" path))
+                      (keepass-pick--paths database))))
 
 (defun keepass-pick--read-entry (database)
   "Ask for an entry in DATABASE and return its path."
@@ -462,6 +468,38 @@ standard input."
         (apply #'keepass-pick--edit-text database entry (append field (list label)))
       (keepass-pick--edit-password database entry))
     (message "Changed %s of %s" label entry)))
+
+(defun keepass-pick--read-new-entry (database)
+  "Ask for the path of a new entry in DATABASE, completing group names."
+  (let ((path (completing-read
+               "New entry (Group/Title): "
+               (seq-filter (lambda (path) (string-suffix-p "/" path))
+                           (keepass-pick--paths database)))))
+    (when (or (string-empty-p path) (string-suffix-p "/" path))
+      (user-error "Give the new entry a title"))
+    path))
+
+(defun keepass-pick--option (option value)
+  "Return the list (OPTION VALUE), or nil if VALUE is empty."
+  (unless (string-empty-p value)
+    (list option value)))
+
+;;;###autoload
+(defun keepass-pick-add (database)
+  "Add an entry to DATABASE with a user name, URL and password.
+The user name and URL may be empty.  The password is typed twice or
+generated, and goes to the CLI on standard input."
+  (interactive (list (keepass-pick--database)))
+  (let* ((entry (keepass-pick--read-new-entry database))
+         (user-name (read-string "User name: "))
+         (url (read-string "URL: "))
+         (password (keepass-pick--read-new-password)))
+    (apply #'keepass-pick--write database password "add"
+           (append (keepass-pick--option "-u" user-name)
+                   (keepass-pick--option "--url" url)
+                   (keepass-pick--password-arguments password)
+                   (list entry)))
+    (message "Added %s" entry)))
 
 ;;;###autoload
 (defun keepass-pick-forget-password (database)
