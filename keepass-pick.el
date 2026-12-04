@@ -87,6 +87,15 @@ the focus can return to the target window."
                  (repeat :tag "Other command" string))
   :package-version '(keepass-pick . "0.1.0"))
 
+(defcustom keepass-pick-generate-arguments nil
+  "Extra `keepassxc-cli' arguments for a generated password.
+If nil, the CLI makes 32 letters and digits.  For example, the value
+\(\"-L\" \"24\" \"-l\" \"-U\" \"-n\" \"-s\") makes 24 characters that also
+include special characters.  See the generate command in the
+keepassxc-cli manual."
+  :type '(repeat string)
+  :package-version '(keepass-pick . "0.1.0"))
+
 (defun keepass-pick--database ()
   "Return the database file from the option, or ask for one."
   (or keepass-pick-database
@@ -160,6 +169,8 @@ include ERRORS in the message."
     "This entry has no TOTP set up")
    ((string-search "unknown attribute" errors)
     "This entry has no such attribute")
+   ((string-search "Not changing any field" errors)
+    "Nothing to change")
    (t
     (format "%s failed with exit status %d" keepass-pick-program status))))
 
@@ -169,19 +180,25 @@ An error about the entry means the master password was right."
   (or (eql status 0)
       (string-search "Could not find entry" errors)
       (string-search "has no TOTP set up" errors)
-      (string-search "unknown attribute" errors)))
+      (string-search "unknown attribute" errors)
+      (string-search "Not changing any field" errors)))
 
 (defun keepass-pick--run (database command &rest arguments)
+  "Run COMMAND on DATABASE with ARGUMENTS and return the standard output."
+  (apply #'keepass-pick--run-with-input database nil command arguments))
+
+(defun keepass-pick--run-with-input (database input command &rest arguments)
   "Run COMMAND on DATABASE with ARGUMENTS and return the standard output.
-Unlock DATABASE with the cached master password, or ask for it.  Cache
-the password only after a call that unlocked the database."
+Unlock DATABASE with the cached master password, or ask for it.  If
+INPUT is non-nil, send it as the next line after the master password.
+Cache the password only after a call that unlocked the database."
   (unless (file-exists-p database)
     (user-error "No database file %s" database))
   (let* ((key (keepass-pick--cache-key database))
          (password (password-read (format "Master password for %s: "
                                           (abbreviate-file-name database))
                                   key))
-         (line (concat password "\n"))
+         (line (concat password "\n" input (if input "\n" "")))
          (cached nil))
     (unwind-protect
         (pcase-let ((`(,status ,output ,errors)
@@ -382,6 +399,69 @@ of type."
   (keepass-pick--deliver-field database (keepass-pick--read-entry database)
                                "TOTP code" 'totp
                                (keepass-pick--deliver-function switch)))
+
+(defconst keepass-pick--edit-fields
+  '(("password")
+    ("user name" "-u" "UserName")
+    ("URL" "--url" "URL")
+    ("title" "-t" "Title"))
+  "Map each field label to its edit option and attribute name.")
+
+(defun keepass-pick--read-new-password ()
+  "Ask whether to type or generate a password.
+Return the typed password, or nil to generate one."
+  (when (equal (completing-read (format-prompt "New password" "generate")
+                                '("generate" "type") nil t nil nil "generate")
+               "type")
+    (let ((password (read-passwd "New password: " t)))
+      (when (string-empty-p password)
+        (user-error "Empty password; choose generate instead"))
+      password)))
+
+(defun keepass-pick--password-arguments (password)
+  "Return the CLI arguments that set the password.
+PASSWORD is a typed password, or nil to generate one."
+  (if password
+      (list "-p")
+    (cons "-g" keepass-pick-generate-arguments)))
+
+(defun keepass-pick--write (database password command &rest arguments)
+  "Run the write COMMAND on DATABASE with ARGUMENTS.
+Send PASSWORD on standard input if it is non-nil, then wipe it."
+  (unwind-protect
+      (apply #'keepass-pick--run-with-input database password command arguments)
+    (when password
+      (clear-string password))))
+
+(defun keepass-pick--edit-password (database entry)
+  "Set a typed or generated password for ENTRY in DATABASE."
+  (let ((password (keepass-pick--read-new-password)))
+    (apply #'keepass-pick--write database password "edit"
+           (append (keepass-pick--password-arguments password) (list entry)))))
+
+(defun keepass-pick--edit-text (database entry option attribute label)
+  "Change ATTRIBUTE of ENTRY in DATABASE with the edit OPTION.
+Start from the current value.  LABEL names the field in prompts."
+  (let ((value (read-string (format "New %s: " label)
+                            (keepass-pick--show database entry "-a" attribute))))
+    (when (string-empty-p value)
+      (user-error "The CLI cannot clear a field; use the KeePassXC app"))
+    (keepass-pick--write database nil "edit" option value entry)))
+
+;;;###autoload
+(defun keepass-pick-edit (database)
+  "Pick an entry in DATABASE and change its password, user name, URL or title.
+A new password is typed twice or generated, and goes to the CLI on
+standard input."
+  (interactive (list (keepass-pick--database)))
+  (let* ((entry (keepass-pick--read-entry database))
+         (label (completing-read (format-prompt "Change" "password")
+                                 keepass-pick--edit-fields nil t nil nil "password"))
+         (field (cdr (assoc label keepass-pick--edit-fields))))
+    (if field
+        (apply #'keepass-pick--edit-text database entry (append field (list label)))
+      (keepass-pick--edit-password database entry))
+    (message "Changed %s of %s" label entry)))
 
 ;;;###autoload
 (defun keepass-pick-forget-password (database)

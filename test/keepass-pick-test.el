@@ -235,5 +235,69 @@ Also use an empty kill ring."
                    "Web/Mail/Example has no other attributes"))
     (should-not kill-ring)))
 
+(defmacro keepass-pick-test-with-scratch (database replies &rest body)
+  "Run BODY with DATABASE bound to a temporary copy of the fixture.
+Answer every prompt with the next element of REPLIES, in order.  The
+master password is read only once, as it is cached after the first call."
+  (declare (indent 2))
+  `(let ((,database (make-temp-file "keepass-pick" nil ".kdbx"))
+         (replies ,replies))
+     (copy-file keepass-pick-test-database ,database t)
+     (unwind-protect
+         (cl-letf (((symbol-function 'read-passwd)
+                    (lambda (&rest _) (copy-sequence (pop replies))))
+                   ((symbol-function 'completing-read)
+                    (lambda (&rest _) (pop replies)))
+                   ((symbol-function 'read-string)
+                    (lambda (&rest _) (pop replies))))
+           ,@body)
+       (password-cache-remove (keepass-pick--cache-key ,database))
+       (delete-file ,database))))
+
+(ert-deftest keepass-pick-test-edit-typed-password ()
+  "A typed password is saved, and never appears in the command line."
+  (let ((commands nil)
+        (make-process (symbol-function 'make-process)))
+    (keepass-pick-test-with-scratch database
+        (list "test" "Top" "password" "type" "brand new secret")
+      (cl-letf (((symbol-function 'make-process)
+                 (lambda (&rest arguments)
+                   (push (mapcar #'copy-sequence (plist-get arguments :command))
+                         commands)
+                   (apply make-process arguments))))
+        (keepass-pick-edit database))
+      (should (equal (keepass-pick--show database "Top" "-s" "-a" "Password")
+                     "brand new secret")))
+    (dolist (command commands)
+      (should-not (member "brand new secret" command)))))
+
+(ert-deftest keepass-pick-test-edit-generated-password ()
+  "A generated password replaces the old one."
+  (keepass-pick-test-with-scratch database (list "test" "Top" "password" "generate")
+    (keepass-pick-edit database)
+    (let ((password (keepass-pick--show database "Top" "-s" "-a" "Password")))
+      (should-not (equal password "short"))
+      (should (= (length password) 32)))))
+
+(ert-deftest keepass-pick-test-edit-user-name ()
+  "A user name edit saves the new value."
+  (keepass-pick-test-with-scratch database (list "test" "Top" "user name" "robert")
+    (keepass-pick-edit database)
+    (should (equal (keepass-pick--show database "Top" "-a" "UserName") "robert"))))
+
+(ert-deftest keepass-pick-test-edit-empty-refused ()
+  "An empty value is refused, as the CLI cannot clear a field."
+  (keepass-pick-test-with-scratch database (list "test" "Top" "user name" "")
+    (should (equal (cadr (should-error (keepass-pick-edit database) :type 'user-error))
+                   "The CLI cannot clear a field; use the KeePassXC app"))
+    (should (equal (keepass-pick--show database "Top" "-a" "UserName") "bob"))))
+
+(ert-deftest keepass-pick-test-write-wipes-password ()
+  "A write wipes the new password after the call."
+  (keepass-pick-test-with-scratch database (list "test")
+    (let ((password (copy-sequence "brand new secret")))
+      (keepass-pick--write database password "edit" "-p" "Top")
+      (should (string-empty-p (string-trim password "\0*" "\0*"))))))
+
 (provide 'keepass-pick-test)
 ;;; keepass-pick-test.el ends here
