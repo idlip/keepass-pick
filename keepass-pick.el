@@ -33,6 +33,8 @@
 
 ;;; Code:
 
+(require 'password-cache)
+
 (defgroup keepass-pick nil
   "Use a KeePassXC database through completion."
   :group 'applications
@@ -45,6 +47,124 @@ If nil, each command asks for the file."
   :type '(choice (const :tag "Ask each time" nil)
                  (file :must-match t))
   :package-version '(keepass-pick . "0.1.0"))
+
+(defcustom keepass-pick-program "keepassxc-cli"
+  "The `keepassxc-cli' program, or a wrapper that takes the same arguments."
+  :type 'string
+  :package-version '(keepass-pick . "0.1.0"))
+
+(defcustom keepass-pick-timeout-seconds 15
+  "Stop a `keepassxc-cli' call that runs longer than this many seconds."
+  :type 'natnum
+  :package-version '(keepass-pick . "0.1.0"))
+
+(defcustom keepass-pick-cache-seconds 300
+  "Keep the master password in memory for this many seconds.
+If nil, keep it until Emacs exits or `keepass-pick-forget-password'."
+  :type '(choice (const :tag "Whole session" nil)
+                 (natnum :tag "Seconds"))
+  :package-version '(keepass-pick . "0.1.0"))
+
+(defun keepass-pick--database ()
+  "Return the database file from the option, or ask for one."
+  (or keepass-pick-database
+      (read-file-name "KeePassXC database: " nil nil t)))
+
+(defun keepass-pick--cache-key (database)
+  "Return the password cache key for DATABASE."
+  (concat "keepass-pick:" (expand-file-name database)))
+
+(defun keepass-pick--cache-password (key password)
+  "Cache PASSWORD under KEY for `keepass-pick-cache-seconds'."
+  (if password-cache
+      (let ((password-cache-expiry keepass-pick-cache-seconds))
+        (password-cache-add key password))
+    (clear-string password)))
+
+(defun keepass-pick--join (chunks)
+  "Return the CHUNKS pushed by a process filter as one string.
+Clear each chunk, as it may hold a secret."
+  (prog1 (apply #'concat (reverse chunks))
+    (mapc #'clear-string chunks)))
+
+(defun keepass-pick--send (process secret)
+  "Write SECRET and a newline to the standard input of PROCESS, then close it."
+  (let ((line (concat secret "\n")))
+    (unwind-protect (process-send-string process line)
+      (clear-string line)))
+  (process-send-eof process))
+
+(defun keepass-pick--wait (process)
+  "Wait until PROCESS has finished, or signal an error at the time limit."
+  (let ((deadline (+ (float-time) keepass-pick-timeout-seconds)))
+    (while (process-live-p process)
+      (when (> (float-time) deadline)
+        (user-error "%s took longer than %d seconds"
+                    keepass-pick-program keepass-pick-timeout-seconds))
+      (accept-process-output process 0.05))))
+
+(defun keepass-pick--call (arguments secret)
+  "Run `keepass-pick-program' with ARGUMENTS and SECRET on standard input.
+Return a list (EXIT-STATUS OUTPUT ERRORS)."
+  (let* ((default-directory (expand-file-name "~/"))
+         (output nil)
+         (errors nil)
+         (stderr (make-pipe-process
+                  :name "keepass-pick-stderr" :noquery t :sentinel #'ignore
+                  :filter (lambda (_process chunk) (push chunk errors))))
+         (process (make-process
+                   :name "keepass-pick" :command (cons keepass-pick-program arguments)
+                   :connection-type 'pipe :noquery t :stderr stderr :sentinel #'ignore
+                   :filter (lambda (_process chunk) (push chunk output)))))
+    (unwind-protect
+        (progn
+          (keepass-pick--send process secret)
+          (keepass-pick--wait process)
+          (accept-process-output stderr 0.05)
+          (list (process-exit-status process)
+                (keepass-pick--join output)
+                (keepass-pick--join errors)))
+      (delete-process process)
+      (delete-process stderr))))
+
+(defun keepass-pick--failure-message (database status errors)
+  "Return the message for a failed call on DATABASE.
+STATUS is the exit status and ERRORS the standard error text.  Never
+include ERRORS in the message."
+  (if (string-search "Invalid credentials" errors)
+      (format "Wrong master password for %s" (abbreviate-file-name database))
+    (format "%s failed with exit status %d" keepass-pick-program status)))
+
+(defun keepass-pick--run (database command &rest arguments)
+  "Run COMMAND on DATABASE with ARGUMENTS and return the standard output.
+Unlock DATABASE with the cached master password, or ask for it.  Cache
+the password only after a successful call."
+  (unless (file-exists-p database)
+    (user-error "No database file %s" database))
+  (let* ((key (keepass-pick--cache-key database))
+         (password (password-read (format "Master password for %s: "
+                                          (abbreviate-file-name database))
+                                  key))
+         (cached nil))
+    (unwind-protect
+        (pcase-let ((`(,status ,output ,errors)
+                     (keepass-pick--call
+                      (append (list command (expand-file-name database)) arguments)
+                      password)))
+          (unless (eql status 0)
+            (user-error "%s" (keepass-pick--failure-message database status errors)))
+          (keepass-pick--cache-password key password)
+          (setq cached t)
+          output)
+      (unless cached
+        (password-cache-remove key)
+        (clear-string password)))))
+
+;;;###autoload
+(defun keepass-pick-forget-password (database)
+  "Remove the cached master password for DATABASE."
+  (interactive (list (keepass-pick--database)))
+  (password-cache-remove (keepass-pick--cache-key database)))
 
 (provide 'keepass-pick)
 ;;; keepass-pick.el ends here
