@@ -6,6 +6,10 @@ keepass-pick is a small wrapper around =keepassxc-cli=. It does not reinvent a K
 
 There is no buffer, no mode and nothing to manage. Pick, complete, forget. It should never get in the way.
 
+
+#+caption: Completing-read showing keepass-pick for an entry in test kdbx
+[[file:screenshot.png]]
+
 * Why this package
 Many Emacs packages already talk to KeePass (see [[#Credits][Credits]]). Each one solves it in its own way: a tree buffer, an Ivy front end, the browser protocol with a running app, or a compiled module.
 
@@ -28,6 +32,14 @@ keepass-pick keeps only the essential:
 #+end_src
 
 If =keepass-pick-database= is nil, each command asks for the file. Loading the package changes nothing. You bind the keys, and you enable the auth-source backend.
+
+* Try it
+The repository has a test database with throwaway entries, =test/fixtures/test.kdbx=. Its master password is =test=.
+
+1. =M-x load-file keepass-pick.el= from a clone of the repository.
+2. =M-x keepass-pick=. When it asks for the database, choose =test/fixtures/test.kdbx=. It asks only if =keepass-pick-database= is not set.
+
+=keepass-pick-edit= and =keepass-pick-add= change the test database and play around.
 
 * Commands
 | Command                         | What it does                                                                                                               |
