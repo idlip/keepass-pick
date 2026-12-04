@@ -65,6 +65,11 @@ If nil, keep it until Emacs exits or `keepass-pick-forget-password'."
                  (natnum :tag "Seconds"))
   :package-version '(keepass-pick . "0.1.0"))
 
+(defcustom keepass-pick-clear-seconds 30
+  "Remove a copied secret from the kill ring and clipboard after this many seconds."
+  :type 'natnum
+  :package-version '(keepass-pick . "0.1.0"))
+
 (defun keepass-pick--database ()
   "Return the database file from the option, or ask for one."
   (or keepass-pick-database
@@ -131,9 +136,13 @@ Return a list (EXIT-STATUS OUTPUT ERRORS)."
   "Return the message for a failed call on DATABASE.
 STATUS is the exit status and ERRORS the standard error text.  Never
 include ERRORS in the message."
-  (if (string-search "Invalid credentials" errors)
-      (format "Wrong master password for %s" (abbreviate-file-name database))
-    (format "%s failed with exit status %d" keepass-pick-program status)))
+  (cond
+   ((string-search "Invalid credentials" errors)
+    (format "Wrong master password for %s" (abbreviate-file-name database)))
+   ((string-search "Could not find entry" errors)
+    (format "No such entry in %s" (abbreviate-file-name database)))
+   (t
+    (format "%s failed with exit status %d" keepass-pick-program status))))
 
 (defun keepass-pick--run (database command &rest arguments)
   "Run COMMAND on DATABASE with ARGUMENTS and return the standard output.
@@ -159,6 +168,87 @@ the password only after a successful call."
       (unless cached
         (password-cache-remove key)
         (clear-string password)))))
+
+(defun keepass-pick--shadow-group (path)
+  "Give the group part of entry PATH the `shadow' face and return PATH."
+  (when-let* ((slash (string-match-p (rx "/" (* (not "/")) eos) path)))
+    (add-face-text-property 0 (1+ slash) 'shadow t path))
+  path)
+
+(defun keepass-pick--entries (database)
+  "Return the entry paths in DATABASE, without the groups."
+  (let ((lines (split-string (keepass-pick--run database "ls" "-R" "-f") "\n" t)))
+    (mapcar #'keepass-pick--shadow-group
+            (seq-remove (lambda (line)
+                          (or (string-suffix-p "/" line) (equal line "[empty]")))
+                        lines))))
+
+(defun keepass-pick--read-entry (database)
+  "Ask for an entry in DATABASE and return its path."
+  (let ((entries (keepass-pick--entries database)))
+    (unless entries
+      (user-error "No entries in %s" (abbreviate-file-name database)))
+    (completing-read
+     "Entry: "
+     (lambda (string predicate action)
+       (if (eq action 'metadata)
+           '(metadata (category . keepass-pick-entry))
+         (complete-with-action action entries string predicate)))
+     nil t)))
+
+(defun keepass-pick--show (database entry attribute)
+  "Return the value of ATTRIBUTE of ENTRY in DATABASE."
+  (let ((output (keepass-pick--run database "show" "-s" "-a" attribute entry)))
+    (prog1 (if (string-suffix-p "\n" output)
+               (substring output 0 -1)
+             (copy-sequence output))
+      (clear-string output))))
+
+(defun keepass-pick--clear-selections (secret)
+  "Give up the clipboard and primary selection if they still hold SECRET.
+Leave a selection alone if another program or a later copy owns it."
+  (dolist (type '(CLIPBOARD PRIMARY))
+    (when (and (gui-backend-selection-owner-p type)
+               (equal (gui-get-selection type 'UTF8_STRING) secret))
+      (gui-set-selection type nil))))
+
+(defun keepass-pick--clear-yank-menu (secret)
+  "Remove SECRET from the variable `yank-menu'.
+For a long SECRET the menu holds a new string with its first and last
+characters, so wipe that string too."
+  (when (boundp 'yank-menu)
+    (dolist (item (cdr yank-menu))
+      (when (equal (car item) secret)
+        (clear-string (cadr item))))
+    (setcdr yank-menu (seq-remove (lambda (item) (equal (car item) secret))
+                                  (cdr yank-menu)))))
+
+(defun keepass-pick--clear (secret)
+  "Remove SECRET from the selections, the yank menu and the kill ring.
+Then wipe SECRET, which also wipes the copies that share its string."
+  (keepass-pick--clear-selections secret)
+  (keepass-pick--clear-yank-menu secret)
+  (setq kill-ring (delete secret kill-ring)
+        kill-ring-yank-pointer kill-ring)
+  (clear-string secret))
+
+(defun keepass-pick--copy (secret label)
+  "Copy SECRET to the kill ring and clipboard, and remove it later.
+LABEL names the secret in the message."
+  ;; A user transform could copy or log the secret, out of reach of the clear.
+  (let ((kill-transform-function nil))
+    (kill-new secret))
+  (run-at-time keepass-pick-clear-seconds nil #'keepass-pick--clear secret)
+  (message "Copied %s, clears in %d seconds" label keepass-pick-clear-seconds))
+
+;;;###autoload
+(defun keepass-pick (database)
+  "Pick an entry in DATABASE and copy its password.
+The copy is removed after `keepass-pick-clear-seconds'."
+  (interactive (list (keepass-pick--database)))
+  (let ((entry (keepass-pick--read-entry database)))
+    (keepass-pick--copy (keepass-pick--show database entry "Password")
+                        (format "password of %s" entry))))
 
 ;;;###autoload
 (defun keepass-pick-forget-password (database)
