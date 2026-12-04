@@ -76,7 +76,15 @@ It gets two arguments: the secret and a label that names it.  The
 label never holds a secret.  The function owns the secret string and
 should wipe it with `clear-string' when done."
   :type 'function
-  :options '(keepass-pick-copy)
+  :options '(keepass-pick-copy keepass-pick-type)
+  :package-version '(keepass-pick . "0.1.0"))
+
+(defcustom keepass-pick-type-command '("wtype" "-s" "300" "-")
+  "Program and arguments that type the text on their standard input.
+`keepass-pick-type' uses it.  The default waits 300 milliseconds, so
+the focus can return to the target window."
+  :type '(choice (const :tag "wtype (Wayland)" ("wtype" "-s" "300" "-"))
+                 (repeat :tag "Other command" string))
   :package-version '(keepass-pick . "0.1.0"))
 
 (defun keepass-pick--database ()
@@ -101,11 +109,9 @@ Clear each chunk, as it may hold a secret."
   (prog1 (apply #'concat (reverse chunks))
     (mapc #'clear-string chunks)))
 
-(defun keepass-pick--send (process secret)
-  "Write SECRET and a newline to the standard input of PROCESS, then close it."
-  (let ((line (concat secret "\n")))
-    (unwind-protect (process-send-string process line)
-      (clear-string line)))
+(defun keepass-pick--send (process text)
+  "Write TEXT to the standard input of PROCESS, then close it."
+  (process-send-string process text)
   (process-send-eof process))
 
 (defun keepass-pick--wait (process)
@@ -114,11 +120,11 @@ Clear each chunk, as it may hold a secret."
     (while (process-live-p process)
       (when (> (float-time) deadline)
         (user-error "%s took longer than %d seconds"
-                    keepass-pick-program keepass-pick-timeout-seconds))
+                    (car (process-command process)) keepass-pick-timeout-seconds))
       (accept-process-output process 0.05))))
 
-(defun keepass-pick--call (arguments secret)
-  "Run `keepass-pick-program' with ARGUMENTS and SECRET on standard input.
+(defun keepass-pick--call (command input)
+  "Run COMMAND, a program and its arguments, with INPUT on standard input.
 Return a list (EXIT-STATUS OUTPUT ERRORS)."
   (let* ((default-directory (expand-file-name "~/"))
          (output nil)
@@ -127,12 +133,12 @@ Return a list (EXIT-STATUS OUTPUT ERRORS)."
                   :name "keepass-pick-stderr" :noquery t :sentinel #'ignore
                   :filter (lambda (_process chunk) (push chunk errors))))
          (process (make-process
-                   :name "keepass-pick" :command (cons keepass-pick-program arguments)
+                   :name "keepass-pick" :command command
                    :connection-type 'pipe :noquery t :stderr stderr :sentinel #'ignore
                    :filter (lambda (_process chunk) (push chunk output)))))
     (unwind-protect
         (progn
-          (keepass-pick--send process secret)
+          (keepass-pick--send process input)
           (keepass-pick--wait process)
           (accept-process-output stderr 0.05)
           (list (process-exit-status process)
@@ -175,18 +181,22 @@ the password only after a call that unlocked the database."
          (password (password-read (format "Master password for %s: "
                                           (abbreviate-file-name database))
                                   key))
+         (line (concat password "\n"))
          (cached nil))
     (unwind-protect
         (pcase-let ((`(,status ,output ,errors)
                      (keepass-pick--call
-                      (append (list command (expand-file-name database)) arguments)
-                      password)))
+                      (append (list keepass-pick-program command
+                                    (expand-file-name database))
+                              arguments)
+                      line)))
           (when (keepass-pick--unlocked-p status errors)
             (keepass-pick--cache-password key password)
             (setq cached t))
           (unless (eql status 0)
             (user-error "%s" (keepass-pick--failure-message database status errors)))
           output)
+      (clear-string line)
       (unless cached
         (password-cache-remove key)
         (clear-string password)))))
@@ -313,34 +323,65 @@ several lines can add a wrong name, which the CLI then rejects."
                           keepass-pick--actions nil t nil nil "password")
          keepass-pick--actions))
 
-(defun keepass-pick--deliver-field (database entry label attribute)
-  "Deliver ATTRIBUTE of ENTRY in DATABASE, named LABEL in messages.
-ATTRIBUTE is an attribute name, or `totp' for the current TOTP code."
+(defun keepass-pick-type (secret label)
+  "Type SECRET into the focused window with `keepass-pick-type-command'.
+LABEL names the secret in messages.  Refuse a SECRET with several
+lines, as typing a newline presses Enter."
+  (unwind-protect
+      (progn
+        (when (string-search "\n" secret)
+          (user-error "%s has several lines; copy it instead" label))
+        (let ((status (car (keepass-pick--call keepass-pick-type-command secret))))
+          (unless (eql status 0)
+            (user-error "%s failed with exit status %d"
+                        (car keepass-pick-type-command) status)))
+        (message "Typed %s" label))
+    (clear-string secret)))
+
+(defun keepass-pick--deliver-function (switch)
+  "Return `keepass-pick-deliver-function', or with SWITCH the other built-in.
+The other built-in is `keepass-pick-copy' when the option types, and
+`keepass-pick-type' otherwise."
+  (cond ((not switch) keepass-pick-deliver-function)
+        ((eq keepass-pick-deliver-function #'keepass-pick-type) #'keepass-pick-copy)
+        (t #'keepass-pick-type)))
+
+(defun keepass-pick--deliver-field (database entry label attribute deliver)
+  "Deliver ATTRIBUTE of ENTRY in DATABASE with the function DELIVER.
+LABEL names the attribute in messages.  ATTRIBUTE is an attribute name,
+or `totp' for the current TOTP code."
   (let ((value (if (eq attribute 'totp)
                    (keepass-pick--show database entry "-t")
                  (keepass-pick--show database entry "-s" "-a" attribute))))
     (when (string-empty-p value)
       (user-error "%s has no %s" entry label))
-    (funcall keepass-pick-deliver-function value (format "%s of %s" label entry))))
+    (funcall deliver value (format "%s of %s" label entry))))
 
 ;;;###autoload
-(defun keepass-pick (database)
-  "Pick an entry in DATABASE, then pick what to copy.
-The copy is removed after `keepass-pick-clear-seconds'."
-  (interactive (list (keepass-pick--database)))
+(defun keepass-pick (database &optional switch)
+  "Pick an entry in DATABASE, then pick what to deliver.
+Deliver it with `keepass-pick-deliver-function', which copies by
+default.  With a prefix argument SWITCH, type instead of copy, or copy
+instead of type."
+  (interactive (list (keepass-pick--database) current-prefix-arg))
   (let* ((entry (keepass-pick--read-entry database))
-         (action (keepass-pick--read-action)))
+         (action (keepass-pick--read-action))
+         (deliver (keepass-pick--deliver-function switch)))
     (if (eq (cdr action) 'other)
         (let ((name (keepass-pick--read-attribute database entry)))
-          (keepass-pick--deliver-field database entry name name))
-      (keepass-pick--deliver-field database entry (car action) (cdr action)))))
+          (keepass-pick--deliver-field database entry name name deliver))
+      (keepass-pick--deliver-field database entry (car action) (cdr action)
+                                   deliver))))
 
 ;;;###autoload
-(defun keepass-pick-totp (database)
-  "Pick an entry in DATABASE and copy its current TOTP code."
-  (interactive (list (keepass-pick--database)))
+(defun keepass-pick-totp (database &optional switch)
+  "Pick an entry in DATABASE and deliver its current TOTP code.
+With a prefix argument SWITCH, type instead of copy, or copy instead
+of type."
+  (interactive (list (keepass-pick--database) current-prefix-arg))
   (keepass-pick--deliver-field database (keepass-pick--read-entry database)
-                            "TOTP code" 'totp))
+                               "TOTP code" 'totp
+                               (keepass-pick--deliver-function switch)))
 
 ;;;###autoload
 (defun keepass-pick-forget-password (database)

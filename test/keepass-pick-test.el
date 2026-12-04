@@ -135,6 +135,44 @@ Also use an empty kill ring."
     (should (equal delivered (list keepass-pick-test-secret
                                    "password of Web/Mail/Example")))))
 
+(defmacro keepass-pick-test-with-typing (file &rest body)
+  "Run BODY with a type command that writes its input to FILE."
+  (declare (indent 1))
+  `(let* ((,file (make-temp-file "keepass-pick-typed"))
+          (keepass-pick-type-command (list "cp" "/dev/stdin" ,file)))
+     (unwind-protect (progn ,@body)
+       (delete-file ,file))))
+
+(defun keepass-pick-test-file-text (file)
+  "Return the text of FILE."
+  (with-temp-buffer
+    (insert-file-contents file)
+    (buffer-string)))
+
+(ert-deftest keepass-pick-test-type ()
+  "Typing sends the secret alone, with no newline, then wipes it."
+  (keepass-pick-test-with-typing typed
+    (let ((secret (copy-sequence "short")))
+      (keepass-pick-type secret "test secret")
+      (should (equal (keepass-pick-test-file-text typed) "short"))
+      (should (string-empty-p (string-trim secret "\0*" "\0*"))))))
+
+(ert-deftest keepass-pick-test-type-refuses-lines ()
+  "Typing refuses a secret with several lines and still wipes it."
+  (keepass-pick-test-with-typing typed
+    (let ((secret (copy-sequence "line one\nline two")))
+      (should-error (keepass-pick-type secret "notes") :type 'user-error)
+      (should (equal (keepass-pick-test-file-text typed) ""))
+      (should (string-empty-p (string-trim secret "\0*" "\0*"))))))
+
+(ert-deftest keepass-pick-test-prefix-switches-to-typing ()
+  "With a prefix argument the copy default types instead."
+  (keepass-pick-test-with-typing typed
+    (keepass-pick-test-with-answers (list "Web/Mail/Example" "password")
+      (keepass-pick keepass-pick-test-database t)
+      (should-not kill-ring)
+      (should (equal (keepass-pick-test-file-text typed) keepass-pick-test-secret)))))
+
 (ert-deftest keepass-pick-test-action-default-is-password ()
   "The action prompt offers the password as default, so RET RET copies it."
   (let ((default nil))
