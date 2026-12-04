@@ -99,15 +99,16 @@ It is longer than `yank-menu-length', so the yank menu shortens it.")
     (should (equal yank-menu (list "Select Yank" nil)))
     (should (string-empty-p (string-trim secret "\0*" "\0*")))))
 
-(defmacro keepass-pick-test-with-choices (entry action &rest body)
-  "Run BODY with ENTRY and ACTION as the answers, and an empty kill ring."
-  (declare (indent 2))
+(defmacro keepass-pick-test-with-answers (answers &rest body)
+  "Run BODY with ANSWERS as the replies to the prompts, in order.
+Also use an empty kill ring."
+  (declare (indent 1))
   `(keepass-pick-test-with-password "test"
      (let ((kill-ring nil)
            (kill-ring-yank-pointer nil))
        (cl-letf (((symbol-function 'completing-read)
-                  (lambda (prompt &rest _)
-                    (if (string-prefix-p "Entry" prompt) ,entry ,action)))
+                  (let ((replies ,answers))
+                    (lambda (&rest _) (pop replies))))
                  ((symbol-function 'run-at-time) #'ignore))
          ,@body))))
 
@@ -116,7 +117,7 @@ It is longer than `yank-menu-length', so the yank menu shortens it.")
   (with-current-buffer (messages-buffer)
     (let ((inhibit-read-only t))
       (erase-buffer)))
-  (keepass-pick-test-with-choices "Web/Mail/Example" "password"
+  (keepass-pick-test-with-answers (list "Web/Mail/Example" "password")
     (keepass-pick keepass-pick-test-database)
     (should (equal (car kill-ring) keepass-pick-test-secret)))
   (with-current-buffer (messages-buffer)
@@ -134,13 +135,13 @@ It is longer than `yank-menu-length', so the yank menu shortens it.")
 
 (ert-deftest keepass-pick-test-notes ()
   "Notes come back with all their lines."
-  (keepass-pick-test-with-choices "Top" "notes"
+  (keepass-pick-test-with-answers (list "Top" "notes")
     (keepass-pick keepass-pick-test-database)
     (should (equal (car kill-ring) "line one\nline two"))))
 
 (ert-deftest keepass-pick-test-empty-field ()
   "An empty field is an error and copies nothing."
-  (keepass-pick-test-with-choices "Top" "URL"
+  (keepass-pick-test-with-answers (list "Top" "URL")
     (should (equal (cadr (should-error (keepass-pick keepass-pick-test-database)
                                        :type 'user-error))
                    "Top has no URL"))
@@ -148,19 +149,41 @@ It is longer than `yank-menu-length', so the yank menu shortens it.")
 
 (ert-deftest keepass-pick-test-totp ()
   "The TOTP command copies a six-digit code."
-  (keepass-pick-test-with-choices "Top" nil
+  (keepass-pick-test-with-answers (list "Top")
     (keepass-pick-totp keepass-pick-test-database)
     (should (string-match-p (rx bos (= 6 digit) eos) (car kill-ring)))))
 
 (ert-deftest keepass-pick-test-no-totp-keeps-password ()
   "An entry without TOTP is an error, but the master password stays cached."
-  (keepass-pick-test-with-choices "Web/Mail/Example" nil
+  (keepass-pick-test-with-answers (list "Web/Mail/Example")
     (should (equal (cadr (should-error (keepass-pick-totp keepass-pick-test-database)
                                        :type 'user-error))
                    "This entry has no TOTP set up"))
     (should-not kill-ring)
     (should (password-in-cache-p
              (keepass-pick--cache-key keepass-pick-test-database)))))
+
+(ert-deftest keepass-pick-test-attribute-names ()
+  "Custom attribute names are listed, without the TOTP secret."
+  (keepass-pick-test-with-password "test"
+    (should (equal (keepass-pick--attribute-names keepass-pick-test-database "Top")
+                   '("Description" "PIN")))
+    (should-not (keepass-pick--attribute-names keepass-pick-test-database
+                                               "Web/Mail/Example"))))
+
+(ert-deftest keepass-pick-test-other-attribute ()
+  "A protected custom attribute can be copied."
+  (keepass-pick-test-with-answers (list "Top" "other attribute" "PIN")
+    (keepass-pick keepass-pick-test-database)
+    (should (equal (car kill-ring) "1234"))))
+
+(ert-deftest keepass-pick-test-no-other-attributes ()
+  "An entry without custom attributes is an error and copies nothing."
+  (keepass-pick-test-with-answers (list "Web/Mail/Example" "other attribute")
+    (should (equal (cadr (should-error (keepass-pick keepass-pick-test-database)
+                                       :type 'user-error))
+                   "Web/Mail/Example has no other attributes"))
+    (should-not kill-ring)))
 
 (provide 'keepass-pick-test)
 ;;; keepass-pick-test.el ends here

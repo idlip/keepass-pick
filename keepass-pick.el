@@ -143,6 +143,8 @@ include ERRORS in the message."
     (format "No such entry in %s" (abbreviate-file-name database)))
    ((string-search "has no TOTP set up" errors)
     "This entry has no TOTP set up")
+   ((string-search "unknown attribute" errors)
+    "This entry has no such attribute")
    (t
     (format "%s failed with exit status %d" keepass-pick-program status))))
 
@@ -151,7 +153,8 @@ include ERRORS in the message."
 An error about the entry means the master password was right."
   (or (eql status 0)
       (string-search "Could not find entry" errors)
-      (string-search "has no TOTP set up" errors)))
+      (string-search "has no TOTP set up" errors)
+      (string-search "unknown attribute" errors)))
 
 (defun keepass-pick--run (database command &rest arguments)
   "Run COMMAND on DATABASE with ARGUMENTS and return the standard output.
@@ -258,8 +261,42 @@ LABEL names the secret in the message."
     ("user name" . "UserName")
     ("URL" . "URL")
     ("notes" . "Notes")
-    ("TOTP code" . totp))
-  "Map each action label to the attribute to copy, or to `totp'.")
+    ("TOTP code" . totp)
+    ("other attribute" . other))
+  "Map each action label to the attribute to copy.
+The symbol `totp' means the current TOTP code, and `other' means ask
+for a custom attribute.")
+
+(defconst keepass-pick--hidden-attributes '("otp" "TOTP Seed" "TOTP Settings")
+  "Custom attributes that hold the TOTP secret.  Never offer them.")
+
+(defun keepass-pick--attribute-name (line)
+  "Return the attribute name at the start of LINE, or nil."
+  (when-let* ((colon (string-search ": " line)))
+    (substring line 0 colon)))
+
+(defun keepass-pick--attribute-names (database entry)
+  "Return the names of the custom attributes of ENTRY in DATABASE.
+They follow the Uuid and Tags lines of `show --all'.  A value with
+several lines can add a wrong name, which the CLI then rejects."
+  (let* ((output (keepass-pick--run database "show" "--all" entry))
+         (lines (split-string output "\n" t)))
+    (unwind-protect
+        (seq-difference
+         (delq nil (mapcar #'keepass-pick--attribute-name
+                           (cddr (seq-drop-while
+                                  (lambda (line) (not (string-prefix-p "Uuid: " line)))
+                                  lines))))
+         keepass-pick--hidden-attributes)
+      (mapc #'clear-string lines)
+      (clear-string output))))
+
+(defun keepass-pick--read-attribute (database entry)
+  "Ask for a custom attribute of ENTRY in DATABASE and return its name."
+  (let ((names (keepass-pick--attribute-names database entry)))
+    (unless names
+      (user-error "%s has no other attributes" entry))
+    (completing-read "Attribute: " names nil t)))
 
 (defun keepass-pick--read-action ()
   "Ask what to copy and return its entry in `keepass-pick--actions'."
@@ -284,7 +321,10 @@ The copy is removed after `keepass-pick-clear-seconds'."
   (interactive (list (keepass-pick--database)))
   (let* ((entry (keepass-pick--read-entry database))
          (action (keepass-pick--read-action)))
-    (keepass-pick--copy-field database entry (car action) (cdr action))))
+    (if (eq (cdr action) 'other)
+        (let ((name (keepass-pick--read-attribute database entry)))
+          (keepass-pick--copy-field database entry name name))
+      (keepass-pick--copy-field database entry (car action) (cdr action)))))
 
 ;;;###autoload
 (defun keepass-pick-totp (database)
