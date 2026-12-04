@@ -70,6 +70,15 @@ If nil, keep it until Emacs exits or `keepass-pick-forget-password'."
   :type 'natnum
   :package-version '(keepass-pick . "0.1.0"))
 
+(defcustom keepass-pick-deliver-function #'keepass-pick-copy
+  "Function that delivers a picked secret.
+It gets two arguments: the secret and a label that names it.  The
+label never holds a secret.  The function owns the secret string and
+should wipe it with `clear-string' when done."
+  :type 'function
+  :options '(keepass-pick-copy)
+  :package-version '(keepass-pick . "0.1.0"))
+
 (defun keepass-pick--database ()
   "Return the database file from the option, or ask for one."
   (or keepass-pick-database
@@ -247,7 +256,7 @@ Then wipe SECRET, which also wipes the copies that share its string."
         kill-ring-yank-pointer kill-ring)
   (clear-string secret))
 
-(defun keepass-pick--copy (secret label)
+(defun keepass-pick-copy (secret label)
   "Copy SECRET to the kill ring and clipboard, and remove it later.
 LABEL names the secret in the message."
   ;; A user transform could copy or log the secret, out of reach of the clear.
@@ -304,15 +313,15 @@ several lines can add a wrong name, which the CLI then rejects."
                           keepass-pick--actions nil t nil nil "password")
          keepass-pick--actions))
 
-(defun keepass-pick--copy-field (database entry label attribute)
-  "Copy ATTRIBUTE of ENTRY in DATABASE, named LABEL in messages.
+(defun keepass-pick--deliver-field (database entry label attribute)
+  "Deliver ATTRIBUTE of ENTRY in DATABASE, named LABEL in messages.
 ATTRIBUTE is an attribute name, or `totp' for the current TOTP code."
   (let ((value (if (eq attribute 'totp)
                    (keepass-pick--show database entry "-t")
                  (keepass-pick--show database entry "-s" "-a" attribute))))
     (when (string-empty-p value)
       (user-error "%s has no %s" entry label))
-    (keepass-pick--copy value (format "%s of %s" label entry))))
+    (funcall keepass-pick-deliver-function value (format "%s of %s" label entry))))
 
 ;;;###autoload
 (defun keepass-pick (database)
@@ -323,14 +332,14 @@ The copy is removed after `keepass-pick-clear-seconds'."
          (action (keepass-pick--read-action)))
     (if (eq (cdr action) 'other)
         (let ((name (keepass-pick--read-attribute database entry)))
-          (keepass-pick--copy-field database entry name name))
-      (keepass-pick--copy-field database entry (car action) (cdr action)))))
+          (keepass-pick--deliver-field database entry name name))
+      (keepass-pick--deliver-field database entry (car action) (cdr action)))))
 
 ;;;###autoload
 (defun keepass-pick-totp (database)
   "Pick an entry in DATABASE and copy its current TOTP code."
   (interactive (list (keepass-pick--database)))
-  (keepass-pick--copy-field database (keepass-pick--read-entry database)
+  (keepass-pick--deliver-field database (keepass-pick--read-entry database)
                             "TOTP code" 'totp))
 
 ;;;###autoload

@@ -90,7 +90,7 @@ It is longer than `yank-menu-length', so the yank menu shortens it.")
     (cl-letf (((symbol-function 'run-at-time)
                (lambda (_time _repeat function &rest _arguments)
                  (setq timer-function function))))
-      (keepass-pick--copy secret "test secret"))
+      (keepass-pick-copy secret "test secret"))
     (should (eq (car kill-ring) secret))
     (should (string-prefix-p "correct ho" (cadr (cadr yank-menu))))
     (should (eq timer-function #'keepass-pick--clear))
@@ -122,6 +122,18 @@ Also use an empty kill ring."
     (should (equal (car kill-ring) keepass-pick-test-secret)))
   (with-current-buffer (messages-buffer)
     (should-not (string-search keepass-pick-test-secret (buffer-string)))))
+
+(ert-deftest keepass-pick-test-deliver-function ()
+  "A custom deliver function gets the secret and label, and nothing is copied."
+  (let ((delivered nil))
+    (keepass-pick-test-with-answers (list "Web/Mail/Example" "password")
+      (let ((keepass-pick-deliver-function
+             (lambda (secret label)
+               (setq delivered (list (copy-sequence secret) label)))))
+        (keepass-pick keepass-pick-test-database))
+      (should-not kill-ring))
+    (should (equal delivered (list keepass-pick-test-secret
+                                   "password of Web/Mail/Example")))))
 
 (ert-deftest keepass-pick-test-action-default-is-password ()
   "The action prompt offers the password as default, so RET RET copies it."
