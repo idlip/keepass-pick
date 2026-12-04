@@ -330,5 +330,71 @@ master password is read only once, as it is cached after the first call."
     (should (equal (cadr (should-error (keepass-pick-add database) :type 'user-error))
                    "Give the new entry a title"))))
 
+(require 'auth-source)
+
+(defmacro keepass-pick-test-with-auth-source (prompts &rest body)
+  "Run BODY with only the keepass-pick backend in `auth-sources'.
+Collect the master password prompts in the variable PROMPTS."
+  (declare (indent 1))
+  `(let ((auth-sources nil)
+         (auth-source-backend-parser-functions auth-source-backend-parser-functions)
+         (auth-source-do-cache nil)
+         (keepass-pick-database keepass-pick-test-database)
+         (,prompts nil))
+     (password-cache-remove (keepass-pick--cache-key keepass-pick-test-database))
+     (cl-letf (((symbol-function 'read-passwd)
+                (lambda (prompt &rest _)
+                  (push prompt ,prompts)
+                  (copy-sequence "test"))))
+       (keepass-pick-auth-source-enable)
+       ,@body)))
+
+(ert-deftest keepass-pick-test-auth-source-found ()
+  "An exact host gives the user name and, on demand, the password."
+  (keepass-pick-test-with-auth-source prompts
+    (let ((token (car (auth-source-search :host "mail.example.org" :port 587 :max 1))))
+      (should (equal (plist-get token :user) "alice"))
+      (should (equal (plist-get token :port) 587))
+      (should (equal (funcall (plist-get token :secret)) keepass-pick-test-secret))
+      (should (string-search "(auth-source: mail.example.org)" (car (last prompts)))))))
+
+(ert-deftest keepass-pick-test-auth-source-exact-host ()
+  "A host that is only part of an entry URL finds nothing."
+  (keepass-pick-test-with-auth-source _prompts
+    (should-not (auth-source-search :host "example.org" :max 1))))
+
+(ert-deftest keepass-pick-test-auth-source-no-results ()
+  "A host with no entry finds nothing, without an error."
+  (keepass-pick-test-with-auth-source _prompts
+    (should-not (auth-source-search :host "nothing.test" :max 1))
+    (should (password-in-cache-p (keepass-pick--cache-key keepass-pick-test-database)))))
+
+(ert-deftest keepass-pick-test-auth-source-user ()
+  "A host with another user name finds nothing."
+  (keepass-pick-test-with-auth-source _prompts
+    (should-not (auth-source-search :host "mail.example.org" :user "bob" :max 1))
+    (should (auth-source-search :host "mail.example.org" :user "alice" :max 1))))
+
+(ert-deftest keepass-pick-test-auth-source-odd-host ()
+  "A host that the search syntax could misread runs no CLI at all."
+  (keepass-pick-test-with-auth-source _prompts
+    (cl-letf (((symbol-function 'make-process)
+               (lambda (&rest _) (error "No CLI call expected"))))
+      (should-not (auth-source-search :host "-mail.example.org" :max 1))
+      (should-not (auth-source-search :host "mail example" :max 1)))))
+
+(ert-deftest keepass-pick-test-load-changes-nothing ()
+  "Loading the package leaves `auth-sources' and its parser hook alone."
+  (let ((output (with-temp-buffer
+                  (call-process
+                   (expand-file-name invocation-name invocation-directory) nil t nil
+                   "-Q" "--batch" "-L" (file-name-directory (locate-library "keepass-pick"))
+                   "--eval" "(require 'auth-source)"
+                   "--eval" "(prin1 (list auth-sources auth-source-backend-parser-functions))"
+                   "--eval" "(require 'keepass-pick)"
+                   "--eval" "(prin1 (list auth-sources auth-source-backend-parser-functions))")
+                  (buffer-string))))
+    (should (string-match (rx bos (group (+? anything) ")") (backref 1) eos) output))))
+
 (provide 'keepass-pick-test)
 ;;; keepass-pick-test.el ends here

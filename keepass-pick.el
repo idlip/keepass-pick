@@ -34,6 +34,14 @@
 ;;; Code:
 
 (require 'password-cache)
+(eval-when-compile
+  (require 'cl-lib)
+  (require 'auth-source)
+  (require 'url-parse))
+(declare-function auth-source-forget-all-cached "auth-source" ())
+(declare-function auth-source-backend "auth-source" (&rest slots))
+(declare-function url-generic-parse-url "url-parse" (url))
+(declare-function slot-value "eieio" (object slot))
 
 (defgroup keepass-pick nil
   "Use a KeePassXC database through completion."
@@ -95,6 +103,9 @@ include special characters.  See the generate command in the
 keepassxc-cli manual."
   :type '(repeat string)
   :package-version '(keepass-pick . "0.1.0"))
+
+(defvar keepass-pick--purpose nil
+  "Why the master password is needed, shown in its prompt, or nil.")
 
 (defun keepass-pick--database ()
   "Return the database file from the option, or ask for one."
@@ -176,6 +187,11 @@ include ERRORS in the message."
    (t
     (format "%s failed with exit status %d" keepass-pick-program status))))
 
+(defun keepass-pick--no-results-p (errors)
+  "Return non-nil if ERRORS says a search found nothing.
+That is an empty answer, not a failure."
+  (string-search "No results for that search term" errors))
+
 (defun keepass-pick--unlocked-p (status errors)
   "Return non-nil if a call with exit STATUS and ERRORS unlocked the database.
 An error about the entry means the master password was right."
@@ -184,7 +200,8 @@ An error about the entry means the master password was right."
       (string-search "has no TOTP set up" errors)
       (string-search "unknown attribute" errors)
       (string-search "Not changing any field" errors)
-      (string-search "Could not create entry" errors)))
+      (string-search "Could not create entry" errors)
+      (keepass-pick--no-results-p errors)))
 
 (defun keepass-pick--run (database command &rest arguments)
   "Run COMMAND on DATABASE with ARGUMENTS and return the standard output."
@@ -198,8 +215,11 @@ Cache the password only after a call that unlocked the database."
   (unless (file-exists-p database)
     (user-error "No database file %s" database))
   (let* ((key (keepass-pick--cache-key database))
-         (password (password-read (format "Master password for %s: "
-                                          (abbreviate-file-name database))
+         (password (password-read (format "Master password for %s%s: "
+                                          (abbreviate-file-name database)
+                                          (if keepass-pick--purpose
+                                              (format " (%s)" keepass-pick--purpose)
+                                            ""))
                                   key))
          (line (concat password "\n" input (if input "\n" "")))
          (cached nil))
@@ -213,7 +233,7 @@ Cache the password only after a call that unlocked the database."
           (when (keepass-pick--unlocked-p status errors)
             (keepass-pick--cache-password key password)
             (setq cached t))
-          (unless (eql status 0)
+          (unless (or (eql status 0) (keepass-pick--no-results-p errors))
             (user-error "%s" (keepass-pick--failure-message database status errors)))
           output)
       (clear-string line)
@@ -500,6 +520,83 @@ generated, and goes to the CLI on standard input."
                    (keepass-pick--password-arguments password)
                    (list entry)))
     (message "Added %s" entry)))
+
+(defun keepass-pick--search-term-p (host)
+  "Return non-nil if HOST is safe as a `keepassxc-cli' search term.
+Allow letters, digits, dots and hyphens.  A leading hyphen would
+exclude the term instead of searching for it."
+  (and (stringp host)
+       (string-match-p (rx bos alnum (* (in alnum ".-")) eos) host)))
+
+(defun keepass-pick--search (database term)
+  "Return the paths of the entries in DATABASE that match the search TERM."
+  (split-string (keepass-pick--run database "search" term) "\n" t))
+
+(defun keepass-pick--url-host (url)
+  "Return the host of URL, or nil.  Read a URL without a scheme as https."
+  (require 'url-parse)
+  (unless (string-empty-p url)
+    (url-host (url-generic-parse-url
+               (if (string-search "://" url) url (concat "https://" url))))))
+
+(defun keepass-pick--user-match-p (wanted user-name)
+  "Return non-nil if USER-NAME fits WANTED, a user name, a list of them, t or nil."
+  (or (memq wanted '(nil t))
+      (member user-name (ensure-list wanted))))
+
+(defun keepass-pick--auth-source-token (database path host user port)
+  "Return an auth-source token for entry PATH in DATABASE, or nil.
+The search matches parts of words, so check here that the URL host or
+the title of the entry is HOST, and that its user name fits USER."
+  (pcase-let ((`(,user-name ,url)
+               (split-string (keepass-pick--show database path "-a" "UserName" "-a" "URL")
+                             "\n")))
+    (when (and (or (string-equal-ignore-case (or (keepass-pick--url-host url) "") host)
+                   (string-equal-ignore-case (file-name-nondirectory path) host))
+               (keepass-pick--user-match-p user user-name))
+      (list :host host
+            :user user-name
+            :port (if (consp port) (car port) port)
+            :secret (lambda ()
+                      (let ((keepass-pick--purpose (format "auth-source: %s" host)))
+                        (keepass-pick--show database path "-s" "-a" "Password")))))))
+
+(cl-defun keepass-pick--auth-source-search (&key backend host user port max
+                                                 &allow-other-keys)
+  "Return at most MAX auth-source tokens that match HOST, USER and PORT.
+BACKEND holds the database file as its source.  Ignore a HOST that is
+not a plain host name, such as t."
+  (let ((database (slot-value backend 'source))
+        (tokens nil))
+    (dolist (host (ensure-list host))
+      (when (keepass-pick--search-term-p host)
+        (let ((keepass-pick--purpose (format "auth-source: %s" host)))
+          (dolist (path (keepass-pick--search database host))
+            (when (< (length tokens) max)
+              (when-let* ((token (keepass-pick--auth-source-token
+                                  database path host user port)))
+                (push token tokens)))))))
+    (nreverse tokens)))
+
+(defun keepass-pick--auth-source-parse (entry)
+  "Return the keepass-pick backend if ENTRY of `auth-sources' names it."
+  (when (and (eq entry 'keepass-pick) keepass-pick-database)
+    (auth-source-backend :source (expand-file-name keepass-pick-database)
+                         :type 'keepass-pick
+                         :search-function #'keepass-pick--auth-source-search)))
+
+;;;###autoload
+(defun keepass-pick-auth-source-enable ()
+  "Let auth-source read passwords from `keepass-pick-database'.
+Add the backend at the end of `auth-sources', so the sources already
+there answer first."
+  (interactive)
+  (unless keepass-pick-database
+    (user-error "Set `keepass-pick-database' first"))
+  (require 'auth-source)
+  (add-hook 'auth-source-backend-parser-functions #'keepass-pick--auth-source-parse)
+  (add-to-list 'auth-sources 'keepass-pick t)
+  (auth-source-forget-all-cached))
 
 ;;;###autoload
 (defun keepass-pick-forget-password (database)
