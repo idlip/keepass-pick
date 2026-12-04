@@ -96,6 +96,10 @@ line two</Value>
 					<Value>a throwaway entry</Value>
 				</String>
 				<String>
+					<Key>Foo</Key>
+					<Value>bar</Value>
+				</String>
+				<String>
 					<Key>PIN</Key>
 					<Value ProtectInMemory="True">1234</Value>
 				</String>

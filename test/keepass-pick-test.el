@@ -217,7 +217,7 @@ Also use an empty kill ring."
   "Custom attribute names are listed, without the TOTP secret."
   (keepass-pick-test-with-password "test"
     (should (equal (keepass-pick--attribute-names keepass-pick-test-database "Top")
-                   '("Description" "PIN")))
+                   '("Description" "Foo" "PIN")))
     (should-not (keepass-pick--attribute-names keepass-pick-test-database
                                                "Web/Mail/Example"))))
 
